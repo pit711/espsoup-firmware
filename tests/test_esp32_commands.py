@@ -44,12 +44,14 @@ void set_chanfreq(unsigned n,unsigned mode){assert(mode==0);channel=n;pll=n;tune
 void rom_set_rf_freq_offset(unsigned c,unsigned n,int offset){assert(offset==0);crystal=c;pll=n;}
 static void vTaskDelay(unsigned n){}
 static bool capture(unsigned n,unsigned source,unsigned clock,unsigned format){captures++;bits=format;clock_code=clock;return true;}
+static bool capture_20m(unsigned n,unsigned format){captures++;bits=format;clock_code=20;return true;}
 '''
         checks=r'''
 int main(void){
  command("INFO");assert(!strcmp(response,"ESP32SDR 6 burst 16380\n"));
  command("CAPS");assert(strstr(response,"RXLIMITS"));assert(strstr(response,"LPFANA"));assert(!strstr(response,"DUALSERIAL"));
  command("LIMITS?");assert(strstr(response,"[0,72,1]"));assert(strstr(response,"\"bandwidth\":[12,67,1,0]"));
+ assert(strstr(response,"\"rates\":[80000000,40000000,20000000,16000000]"));
  command("TRANSPORT?");assert(!strcmp(response,"TRANSPORT UART 2000000\n"));
  command("SYNC 18446744073709551615");assert(!strcmp(response,"SYNC 18446744073709551615\n"));
  command("RANGE?");assert(!strcmp(response,"RANGE 100 6000 1\n"));
@@ -73,9 +75,11 @@ int main(void){
  command("CAP20 16379 1");assert(captures==2&&bits==10&&clock_code==2);
  command("CAP16 256 6");assert(captures==3&&bits==8&&clock_code==0);
  command("RXRUN 16380 0 2 20");assert(captures==5&&bits==10&&!strcmp(response,"END\n"));
- const char *bad[]={"CAP16 16381 0","CAP20 255 0","CAP16 4096 2","CAP16 4096 0 junk","RXRUN 16380 0 1001 20","GAIN MANUAL 73","GAIN MANUAL -1","GAIN SOFTWARE","FREQ 99","FREQ 6001","FREQ -1","FREQ 2413 junk","FREQ 6001","BANDWIDTH 11","BANDWIDTH 68","LPF 128","TX16 256 0","CW START"};
+ command("CAP16 4096 2");assert(captures==6&&bits==8&&clock_code==20);
+ command("CAP20 16380 2");assert(captures==7&&bits==10&&clock_code==20);
+ const char *bad[]={"CAP16 16381 0","CAP20 255 0","CAP16 16381 2","CAP16 255 2","CAP16 4096 3","CAP16 4096 0 junk","RXRUN 16380 0 1001 20","GAIN MANUAL 73","GAIN MANUAL -1","GAIN SOFTWARE","FREQ 99","FREQ 6001","FREQ -1","FREQ 2413 junk","FREQ 6001","BANDWIDTH 11","BANDWIDTH 68","LPF 128","TX16 256 0","CW START"};
  for(unsigned j=0;j<sizeof(bad)/sizeof(bad[0]);j++){command(bad[j]);assert(!strncmp(response,"ERR",3));}
- assert(captures==5);command("RELEASE");assert(!strcmp(response,"OK\n"));
+ assert(captures==7);command("RELEASE");assert(!strcmp(response,"OK\n"));
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

@@ -210,6 +210,9 @@ or `CAP20 <samples> <rate-index>` for packed signed 10-bit I/Q. The reply is
 `ceil(samples × bits-per-component × 2 / 8)` binary bytes. Verify the
 payload CRC32 before using the samples. Rate indices 0–6 select 80, 40, 20, 10,
 8, 4 or 16 MS/s respectively; use only rates advertised by `LIMITS?`.
+On the original ESP32, 20 MS/s is derived on the chip from a 40 MS/s capture
+(7-tap half-band filter, decimation by 2); snapshots longer than 8190 samples
+are joined from two captures with a short gap between them.
 
 Finish reading each reply before sending another command. Failures return
 `ERR <reason>`. `SYNC <nonce>` echoes the nonce to let clients resynchronize

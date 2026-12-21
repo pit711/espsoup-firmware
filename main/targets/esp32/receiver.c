@@ -155,6 +155,93 @@ static bool capture(unsigned n, unsigned source, unsigned clock, unsigned bits) 
     return burst_serial_send(header, length) && burst_serial_send(samples, bytes);
 }
 
+/* 20 MS/s (rate index 2). The original ESP32 has no 20 MS/s hardware clock,
+ * so capture at 40 MS/s, low-pass with a
+ * 7-tap half-band filter [-1 0 9 16 9 0 -1]/32 and keep every second sample.
+ * The 64 KiB capture aperture holds MAX_SAMPLES raw words, i.e. DEC_CHUNK
+ * output samples per hardware capture. Longer requests are made of several
+ * back-to-back captures; between two chunks there is a short gap (the time of
+ * one capture setup plus filtering), so the result is not phase-continuous
+ * across chunk boundaries. */
+#define DEC_CHUNK 8190u
+static inline int sx10(uint32_t v) { return (int)((v & 0x3ff) ^ 0x200) - 0x200; }
+static inline int clamp10(int v) { return v > 511 ? 511 : v < -512 ? -512 : v; }
+static inline uint32_t pack10(int i, int q) {
+    i = clamp10(i);
+    q = clamp10(q);
+    return ((uint32_t)i & 0x3ff) | (((uint32_t)q & 0x3ff) << 10);
+}
+static uint32_t decimated(unsigned raw, unsigned k) {
+    static const int tap[4] = {16, 9, 0, -1};
+    unsigned c = 2*k;
+    int si = 0, sq = 0;
+    for (int d = -3; d <= 3; d++) {
+        int t = tap[d < 0 ? -d : d];
+        if (!t) continue;
+        int j = (int)c + d;
+        if (j < 0) j = 0;
+        if (j >= (int)raw) j = raw - 1;
+        uint32_t w = samples[j];
+        si += t * sx10(w);
+        sq += t * sx10(w >> 10);
+    }
+    return pack10((si + 16) >> 5, (sq + 16) >> 5);
+}
+/* Decimate samples[0..2m) in place into samples[0..m). Output k needs inputs
+ * 2k-3..2k+3, which are never below k once k >= 3; the first outputs go
+ * through a small buffer. */
+static void decimate_in_place(unsigned m) {
+    uint32_t head[4];
+    unsigned first = m < 4 ? m : 4;
+    for (unsigned k = 0; k < first; k++) head[k] = decimated(2*m, k);
+    for (unsigned k = first; k < m; k++) samples[k] = decimated(2*m, k);
+    for (unsigned k = 0; k < first; k++) samples[k] = head[k];
+}
+static bool capture_20m(unsigned n, unsigned bits) {
+    if (bits == 32) {
+        if (n > DEC_CHUNK) { reply("ERR capture_settings\n"); return false; }
+    } else if (bits != 8 && bits != 10) { reply("ERR capture_settings\n"); return false; }
+    size_t bytes = bits == 8 ? n * 2 : bits == 10 ? (n * 20 + 7) / 8 : n * 4;
+    uint8_t *out = heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
+    if (!out) { reply("ERR no_memory\n"); return false; }
+    unsigned done = 0, elapsed_total = 0;
+    while (done < n) {
+        unsigned m = n - done;
+        if (m > DEC_CHUNK) m = DEC_CHUNK;
+        /* keep 10-bit packing on sample pairs: only the last chunk may be odd */
+        if (bits == 10 && done + m < n) m &= ~1u;
+        unsigned raw = 2*m, elapsed;
+        if (raw < 256) raw = 256;
+        if (!acquire_iq(raw, 0, 2, &elapsed)) { heap_caps_free(out); return false; }
+        elapsed_total += elapsed;
+        decimate_in_place(m);
+        if (bits == 8) {
+            for (unsigned j = 0; j < m; j++) {
+                uint32_t w = samples[j];
+                out[2*(done+j)] = (w >> 2) & 255;
+                out[2*(done+j)+1] = (w >> 12) & 255;
+            }
+        } else if (bits == 10) {
+            uint8_t *p = out + (done / 2) * 5;
+            for (unsigned j = 0; j < m; j += 2, p += 5) {
+                uint32_t a = samples[j] & 0xfffff;
+                uint32_t b = j+1 < m ? samples[j+1] & 0xfffff : 0;
+                p[0] = a; p[1] = a >> 8; p[2] = (a >> 16) | (b << 4);
+                if (j+1 < m) { p[3] = b >> 4; p[4] = b >> 12; }
+            }
+        } else {
+            memcpy(out + 4*done, samples, 4*m);
+        }
+        done += m;
+    }
+    uint32_t crc = esp_rom_crc32_le(0, out, bytes);
+    char header[96];
+    int length = snprintf(header, sizeof(header), "DATA %u %08"PRIx32" %u\n", n, crc, elapsed_total);
+    bool ok = burst_serial_send(header, length) && burst_serial_send(out, bytes);
+    heap_caps_free(out);
+    return ok;
+}
+
 static void apply_gain(void) {
     uint32_t gain = REG_READ(RX_GAIN);
     if (hardware_agc) REG_CLR_BIT(RX_GAIN, BIT(23));
@@ -178,6 +265,7 @@ static void tune_rx(unsigned mhz) {
 }
 
 static bool capture_rate(unsigned n, unsigned rate, unsigned format) {
+    if (rate == 2 && n >= 256 && n <= MAX_SAMPLES) return capture_20m(n, format);
     if (n < 256 || n > MAX_SAMPLES || (rate != 0 && rate != 1 && rate != 6)) {
         reply("ERR capture_settings\n"); return false;
     }
@@ -205,7 +293,7 @@ static void command(const char *line) {
         rom_chip_i2c_readReg(0x67,1,1), rom_chip_i2c_readReg(0x67,1,2));
     else if (!strcmp(line, "TRANSPORT?")) reply("TRANSPORT UART %u\n", burst_serial_baud());
     else if (!strcmp(line, "LIMITS?")) {
-        reply("LIMITS {\"gain\":[0,%u,1],\"bandwidth\":[%u,%u,1,0],\"rates\":[80000000,40000000,16000000],\"bits\":[8,10]}\n", gain_max, RX_BANDWIDTH_MIN, RX_BANDWIDTH_MAX);
+        reply("LIMITS {\"gain\":[0,%u,1],\"bandwidth\":[%u,%u,1,0],\"rates\":[80000000,40000000,20000000,16000000],\"bits\":[8,10]}\n", gain_max, RX_BANDWIDTH_MIN, RX_BANDWIDTH_MAX);
     } else if (!strcmp(line, "RANGE?")) reply(RX_TUNING_RANGE_REPLY);
     else if (sscanf(line, "SYNC %"SCNu64" %c", &nonce, &extra) == 1) reply("SYNC %"PRIu64"\n", nonce);
     else if (!strcmp(line, "RELEASE")) reply("OK\n");
